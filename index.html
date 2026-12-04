@@ -145,21 +145,29 @@ $("form").onsubmit = async (e) => {
   jobs.unshift(job); save(); render();
   $("url").value = ""; $("formMsg").hidden = true;
   try {
-    const res = await gh(`/repos/${cfg.repo}/actions/workflows/${WORKFLOW}/dispatches`, {
-      method: "POST",
-      body: JSON.stringify({ ref: "main", inputs: { url, job_id: job.id }, return_run_details: true }),
-    });
-    if (res && res.workflow_run_id) update(job, { runId: res.workflow_run_id, runUrl: res.html_url });
+    await dispatch(job);
     await track(job);
   } catch (err) {
     update(job, { state: "failed", msg: "Gagal: " + err.message });
   }
 };
 
+const MAX_TRIES = 3;
+const runKey = (job) => job.id + (job.attempt > 1 ? "-" + job.attempt : "");
+
+async function dispatch(job) {
+  if (!job.attempt) job.attempt = 1;
+  const res = await gh(`/repos/${cfg.repo}/actions/workflows/${WORKFLOW}/dispatches`, {
+    method: "POST",
+    body: JSON.stringify({ ref: "main", inputs: { url: job.url, job_id: runKey(job) }, return_run_details: true }),
+  });
+  if (res && res.workflow_run_id) update(job, { runId: res.workflow_run_id, runUrl: res.html_url });
+}
+
 async function findRun(job) {
   for (let i = 0; i < 20 && !job.runId; i++) {
     const r = await gh(`/repos/${cfg.repo}/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&per_page=20`);
-    const run = r.workflow_runs.find((x) => x.display_title === `dl ${job.id}`);
+    const run = r.workflow_runs.find((x) => x.display_title === `dl ${runKey(job)}`);
     if (run) update(job, { runId: run.id, runUrl: run.html_url });
     else await sleep(3000);
   }
@@ -174,7 +182,14 @@ async function track(job) {
     if (!job.runUrl) update(job, { runUrl: run.html_url });
     if (run.status === "completed") {
       if (run.conclusion !== "success") {
-        update(job, { state: "failed", msg: `Gagal (${run.conclusion}). Buka log; kalau YouTube minta "not a bot", isi secret YT_COOKIES.` });
+        if (run.conclusion === "failure" && job.attempt < MAX_TRIES) {
+          // YouTube often blocks one GitHub server but not the next: retry on a fresh runner.
+          update(job, { attempt: job.attempt + 1, runId: null, runUrl: null,
+                        msg: `YouTube menolak server ini, coba ulang (${job.attempt + 1}/${MAX_TRIES})…` });
+          await dispatch(job);
+          return track(job);
+        }
+        update(job, { state: "failed", msg: `Gagal (${run.conclusion}) setelah ${job.attempt} percobaan. Buka log; mungkin cookies YT_COOKIES perlu diperbarui.` });
         return;
       }
       break;

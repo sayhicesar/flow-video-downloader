@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flow Video Downloader</title>
+<style>
+  :root { --bg:#0b0b0c; --card:#161618; --line:#2a2a2e; --text:#ececee; --muted:#9a9aa2; --accent:#8ab4f8; --ok:#5fd38d; --bad:#f28b82; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:40px 20px 80px; }
+  h1 { font-size:22px; font-weight:600; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 28px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
+  .row { display:flex; gap:10px; }
+  input { flex:1; min-width:0; background:#0f0f11; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:12px 14px; font:inherit; }
+  input:focus { outline:none; border-color:var(--accent); }
+  button { background:var(--accent); color:#0b0b0c; border:0; border-radius:10px; padding:12px 18px; font:inherit; font-weight:600; cursor:pointer; white-space:nowrap; }
+  button.ghost { background:transparent; color:var(--muted); border:1px solid var(--line); font-weight:500; padding:8px 12px; }
+  button:disabled { opacity:.5; cursor:default; }
+  label { display:block; font-size:13px; color:var(--muted); margin:12px 0 6px; }
+  details summary { cursor:pointer; color:var(--muted); }
+  .hint { font-size:13px; color:var(--muted); }
+  .hint a, .job a { color:var(--accent); }
+  .job { border-top:1px solid var(--line); padding:14px 0 4px; }
+  .job:first-child { border-top:0; padding-top:0; }
+  .job .url { font-size:13px; color:var(--muted); word-break:break-all; }
+  .job .status { margin-top:4px; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  .bar { height:4px; background:var(--line); border-radius:4px; overflow:hidden; margin-top:8px; }
+  .bar i { display:block; height:100%; width:0; background:var(--accent); transition:width .6s; }
+  .empty { color:var(--muted); font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Flow Video Downloader</h1>
+  <p class="sub">Tempel link YouTube / TikTok / Instagram. Hasilnya MP4 H.264, siap di-upload ke Google Flow.</p>
+
+  <div class="card">
+    <form id="form" class="row">
+      <input id="url" type="url" placeholder="https://www.youtube.com/shorts/..." required autocomplete="off">
+      <button id="go" type="submit">Download</button>
+    </form>
+    <p id="formMsg" class="hint" hidden></p>
+  </div>
+
+  <div class="card">
+    <div id="jobs"><p class="empty">Belum ada download.</p></div>
+  </div>
+
+  <div class="card">
+    <details id="settings">
+      <summary>Pengaturan GitHub</summary>
+      <label for="token">Token GitHub (disimpan hanya di browser ini)</label>
+      <input id="token" type="password" autocomplete="off" placeholder="github_pat_...">
+      <label for="repo">Repo</label>
+      <input id="repo" placeholder="username/flow-video-downloader">
+      <p class="hint">Buat token di <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">GitHub → Fine-grained token</a>:
+        pilih <b>Only select repositories</b> → repo ini, lalu <b>Repository permissions → Actions: Read and write</b>.</p>
+      <p class="hint">Kalau YouTube menolak ("confirm you're not a bot"), tambahkan secret <code>YT_COOKIES</code> berisi cookies.txt di Settings → Secrets → Actions pada repo.</p>
+      <div class="row" style="margin-top:10px"><button id="save" type="button" class="ghost">Simpan</button></div>
+    </details>
+  </div>
+</main>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const API = "https://api.github.com";
+const WORKFLOW = "download.yml";
+
+function defaultRepo() {
+  const m = location.hostname.match(/^([^.]+)\.github\.io$/);
+  const seg = location.pathname.split("/").filter(Boolean)[0];
+  return m && seg ? `${m[1]}/${seg}` : "";
+}
+const cfg = {
+  get token() { return localStorage.getItem("fvd_token") || ""; },
+  get repo() { return localStorage.getItem("fvd_repo") || defaultRepo(); },
+};
+$("token").value = cfg.token;
+$("repo").value = cfg.repo;
+if (!cfg.token || !cfg.repo) $("settings").open = true;
+$("save").onclick = () => {
+  localStorage.setItem("fvd_token", $("token").value.trim());
+  localStorage.setItem("fvd_repo", $("repo").value.trim());
+  $("settings").open = false;
+  flash("Pengaturan disimpan.");
+};
+
+function flash(msg, bad) {
+  const p = $("formMsg");
+  p.hidden = false; p.textContent = msg; p.className = "hint " + (bad ? "bad" : "");
+}
+
+async function gh(path, opts = {}) {
+  const r = await fetch(API + path, {
+    ...opts,
+    headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${cfg.token}`,
+               "X-GitHub-Api-Version": "2022-11-28", ...(opts.headers || {}) },
+  });
+  if (!r.ok) {
+    let msg = `${r.status}`;
+    try { msg += " " + (await r.json()).message; } catch {}
+    throw new Error(msg);
+  }
+  return r.status === 204 ? null : r.json();
+}
+
+/* ---------- job list (persisted) ---------- */
+let jobs = JSON.parse(localStorage.getItem("fvd_jobs") || "[]");
+const save = () => localStorage.setItem("fvd_jobs", JSON.stringify(jobs.slice(0, 20)));
+
+function render() {
+  const box = $("jobs");
+  if (!jobs.length) { box.innerHTML = '<p class="empty">Belum ada download.</p>'; return; }
+  box.innerHTML = "";
+  for (const j of jobs) {
+    const el = document.createElement("div");
+    el.className = "job";
+    const url = document.createElement("div"); url.className = "url"; url.textContent = j.url;
+    const st = document.createElement("div"); st.className = "status";
+    const cls = j.state === "done" ? "ok" : j.state === "failed" ? "bad" : "";
+    st.innerHTML = `<span class="${cls}"></span>`;
+    st.firstChild.textContent = j.msg || "";
+    if (j.runUrl) st.insertAdjacentHTML("beforeend", ` · <a href="${j.runUrl}" target="_blank" rel="noopener">log</a>`);
+    if (j.state === "done" && j.artifactId) {
+      const b = document.createElement("button"); b.className = "ghost"; b.style.marginLeft = "8px";
+      b.textContent = "Download lagi"; b.onclick = () => fetchFile(j);
+      st.append(b);
+    }
+    el.append(url, st);
+    if (j.state === "running") { const bar = document.createElement("div"); bar.className = "bar"; bar.innerHTML = `<i style="width:${j.pct || 5}%"></i>`; el.append(bar); }
+    box.append(el);
+  }
+}
+const update = (j, patch) => { Object.assign(j, patch); save(); render(); };
+
+/* ---------- flow ---------- */
+$("form").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!cfg.token || !cfg.repo) { $("settings").open = true; flash("Isi token dan repo dulu di Pengaturan GitHub.", true); return; }
+  const url = $("url").value.trim();
+  const job = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), url, state: "running", msg: "Mengirim ke GitHub…", pct: 3 };
+  jobs.unshift(job); save(); render();
+  $("url").value = ""; $("formMsg").hidden = true;
+  try {
+    const res = await gh(`/repos/${cfg.repo}/actions/workflows/${WORKFLOW}/dispatches`, {
+      method: "POST",
+      body: JSON.stringify({ ref: "main", inputs: { url, job_id: job.id }, return_run_details: true }),
+    });
+    if (res && res.workflow_run_id) update(job, { runId: res.workflow_run_id, runUrl: res.html_url });
+    await track(job);
+  } catch (err) {
+    update(job, { state: "failed", msg: "Gagal: " + err.message });
+  }
+};
+
+async function findRun(job) {
+  for (let i = 0; i < 20 && !job.runId; i++) {
+    const r = await gh(`/repos/${cfg.repo}/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&per_page=20`);
+    const run = r.workflow_runs.find((x) => x.display_title === `dl ${job.id}`);
+    if (run) update(job, { runId: run.id, runUrl: run.html_url });
+    else await sleep(3000);
+  }
+  if (!job.runId) throw new Error("run tidak ditemukan");
+}
+
+async function track(job) {
+  await findRun(job);
+  const started = Date.now();
+  while (true) {
+    const run = await gh(`/repos/${cfg.repo}/actions/runs/${job.runId}`);
+    if (!job.runUrl) update(job, { runUrl: run.html_url });
+    if (run.status === "completed") {
+      if (run.conclusion !== "success") {
+        update(job, { state: "failed", msg: `Gagal (${run.conclusion}). Buka log; kalau YouTube minta "not a bot", isi secret YT_COOKIES.` });
+        return;
+      }
+      break;
+    }
+    let step = run.status === "queued" ? "Antre di GitHub…" : "Memproses…";
+    try {
+      const { jobs: js } = await gh(`/repos/${cfg.repo}/actions/runs/${job.runId}/jobs`);
+      const cur = js[0]?.steps?.find((s) => s.status === "in_progress");
+      if (cur) step = cur.name + "…";
+    } catch {}
+    const pct = Math.min(90, 5 + (Date.now() - started) / 1000 * 1.2);
+    update(job, { msg: step, pct });
+    await sleep(4000);
+  }
+  const { artifacts } = await gh(`/repos/${cfg.repo}/actions/runs/${job.runId}/artifacts`);
+  if (!artifacts.length) { update(job, { state: "failed", msg: "Selesai tapi file tidak ada." }); return; }
+  update(job, { artifactId: artifacts[0].id, fileName: artifacts[0].name, msg: "Mengunduh file…", pct: 95 });
+  await fetchFile(job);
+}
+
+async function fetchFile(job) {
+  try {
+    const r = await fetch(`${API}/repos/${cfg.repo}/actions/artifacts/${job.artifactId}/zip`,
+      { headers: { Authorization: `Bearer ${cfg.token}` } });
+    if (!r.ok) throw new Error(r.status === 410 ? "file sudah kedaluwarsa (disimpan 1 hari)" : `HTTP ${r.status}`);
+    let blob = await r.blob();
+    let name = job.fileName || "video.mp4";
+    const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+    if (head[0] === 0x50 && head[1] === 0x4b) {           // zipped artifact → unzip
+      const { unzipSync } = await import("https://esm.sh/fflate@0.8.2");
+      const files = unzipSync(new Uint8Array(await blob.arrayBuffer()));
+      const [fn, data] = Object.entries(files).find(([n]) => n.endsWith(".mp4"));
+      name = fn.split("/").pop(); blob = new Blob([data], { type: "video/mp4" });
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    update(job, { state: "done", msg: `Selesai: ${name}` });
+  } catch (err) {
+    update(job, { state: "done", msg: `Siap — unduh manual dari halaman log (${err.message})` });
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+render();
+for (const j of jobs) if (j.state === "running" && cfg.token) track(j).catch((e) => update(j, { state: "failed", msg: "Gagal: " + e.message }));
+</script>
+</body>
+</html>
